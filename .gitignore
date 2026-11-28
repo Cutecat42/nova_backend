@@ -2,3 +2,7 @@ node_modules
 .env
 .env.*
 !.env.example
+models/
+testRouter.js
+router-log.jsonl
+viewLog.js

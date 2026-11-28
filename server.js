@@ -4,6 +4,8 @@ import cors from "cors";
 import dotenv from "dotenv";
 import fetch from "node-fetch";
 import { HindsightClient } from "@vectorize-io/hindsight-client";
+import fs from "fs";
+import { routeThinking, preloadThinkRouter } from "./thinkRouter.js";
 
 dotenv.config();
 
@@ -204,7 +206,7 @@ app.post(
   async (req, res) => {
     const requestStarted = Date.now();
 
-    const { session_id, ...ollamaPayload } = req.body;
+        const { session_id, route_think, router_context, ...ollamaPayload } = req.body;
 
     console.log("\n----------------------------------------");
     console.log("📨 NEW CHAT REQUEST");
@@ -224,6 +226,37 @@ app.post(
         );
       }
     });
+
+          // ---- Think router: decide think on/off for this request ----
+      if (route_think) {
+        const lastUser = [...(ollamaPayload.messages || [])]
+          .reverse()
+          .find((m) => m.role === "user");
+
+        const typed = String(lastUser?.content || "").split(
+          "\n\n[CURRENT SAVED LISTS"
+        )[0];
+
+        const decision = await routeThinking(typed, router_context || "");
+
+                fs.appendFile(
+          "router-log.jsonl",
+          JSON.stringify({
+            t: new Date().toISOString(),
+            session: session_id,
+            msg: typed.slice(0, 300),
+            ctx: String(router_context || "").slice(-400),
+            decision,
+          }) + "\n",
+          () => {},
+        );
+
+        if (decision.think) {
+          delete ollamaPayload.think; 
+        } else {
+          ollamaPayload.think = false;
+        }
+      }
 
     try {
       console.log("⏳ Sending request to Ollama...");
@@ -494,4 +527,5 @@ app.listen(PORT, () => {
   console.log(
     `📂 Watching Project Root: ${process.env.PROJECT_ROOT}`
   );
+  preloadThinkRouter();
 });
