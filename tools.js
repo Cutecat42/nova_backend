@@ -21,6 +21,10 @@ const MAX_ENTRIES = 200;
 const MAX_FILE_CHARS = 100000;
 const MAX_WEB_CHARS = 4000;
 
+const SEARCH_SKIP = new Set([
+  "dist", "build", "coverage", ".wrangler", ".next", "package-lock.json",
+]);
+
 // Re-read on every call so editing projects.json needs no restart.
 async function loadProjects(fallbackRoot) {
   try {
@@ -58,7 +62,7 @@ async function resolveSafe(fallbackRoot, project, relPath = ".") {
   if (outside || rel.split(path.sep).some(isBlocked)) {
     throw new Error("Access denied.");
   }
-  return { target, key };
+    return { target, key, root };
 }
 
 // ---------- The tool list ----------
@@ -115,7 +119,7 @@ const tools = {
     schema: {
       name: "read_file",
       description:
-        "Read a text or code file from one of the user's projects. Use list_directory first if you don't know the exact path. Only for coding or project questions.",
+                "Read a text or code file from one of the user's projects. Imports are relative to the importing file's folder: if src/App.jsx imports './components/Login.jsx', read 'src/components/Login.jsx'. If an import has no file extension, try .jsx, .js, then index.js. Use search_in_project to find a name, or list_directory if unsure of a path. Only for coding or project questions.",
       parameters: {
         type: "object",
         properties: {
@@ -149,7 +153,81 @@ const tools = {
     },
   },
 
-    web_search: {
+    search_in_project: {
+    schema: {
+      name: "search_in_project",
+      description:
+        "Find where a function, variable, component, or text appears in a project's code. Use this FIRST when asked about a specific name (e.g. 'what does handleLogin do'). Returns file paths and line numbers; then use read_file on the best match. Only for coding or project questions.",
+      parameters: {
+        type: "object",
+        properties: {
+          project: {
+            type: "string",
+            description: "Project name from list_projects. Optional; defaults to the first project.",
+          },
+          query: {
+            type: "string",
+            description: "Exact name or text to find, e.g. 'handleLogin'. Case-insensitive, literal match.",
+          },
+          dir_path: {
+            type: "string",
+            description: "Optional subfolder to limit the search, e.g. 'src'.",
+          },
+        },
+        required: ["query"],
+      },
+    },
+    run: async ({ project, query, dir_path = "." }, projectRoot) => {
+      const needle = String(query || "").trim().toLowerCase();
+      if (needle.length < 2) throw new Error("query must be at least 2 characters.");
+      const { target: start, key, root } = await resolveSafe(projectRoot, project, dir_path);
+
+      const MAX_MATCHES = 30;
+      const MAX_FILES = 2000;
+      const matches = [];
+      let filesScanned = 0;
+      const done = () => matches.length >= MAX_MATCHES || filesScanned >= MAX_FILES;
+
+      async function walk(dir) {
+        if (done()) return;
+        const items = await fs.promises.readdir(dir, { withFileTypes: true });
+        for (const item of items) {
+          if (done()) return;
+          if (isBlocked(item.name) || SEARCH_SKIP.has(item.name) || item.isSymbolicLink()) continue;
+          const full = path.join(dir, item.name);
+          if (item.isDirectory()) {
+            await walk(full);
+            continue;
+          }
+          if (!READABLE_EXTENSIONS.has(path.extname(item.name).toLowerCase())) continue;
+          filesScanned++;
+          const stat = await fs.promises.stat(full);
+          if (stat.size > 1_000_000) continue;
+          const lines = (await fs.promises.readFile(full, "utf8")).split("\n");
+          for (let i = 0; i < lines.length && matches.length < MAX_MATCHES; i++) {
+            if (lines[i].toLowerCase().includes(needle)) {
+              matches.push({
+                file: path.relative(root, full).split(path.sep).join("/"),
+                line: i + 1,
+                text: lines[i].trim().slice(0, 200),
+              });
+            }
+          }
+        }
+      }
+
+      await walk(start);
+      return {
+        project: key,
+        query,
+        matches,
+        truncated: done(),
+        tip: "Use read_file on the file that DEFINES the name, not just uses it.",
+      };
+    },
+  },
+
+  web_search: {
     schema: {
       name: "web_search",
       description:

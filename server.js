@@ -200,7 +200,7 @@ app.post(
 // 4. CHAT
 // ==========================================
 
-const MAX_TOOL_ROUNDS = 5;
+const MAX_TOOL_ROUNDS = 8;
 
 async function streamOllamaRound(payload, onChunk) {
   const ollamaRes = await fetch(
