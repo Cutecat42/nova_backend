@@ -1,8 +1,9 @@
-node_modules
+testRouter.js
+viewLog.js
 .env
 .env.*
-!.env.example
+node_modules/
 models/
-testRouter.js
+router-env/
 router-log.jsonl
-viewLog.js
+projects.json

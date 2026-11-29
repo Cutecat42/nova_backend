@@ -6,6 +6,7 @@ import fetch from "node-fetch";
 import { HindsightClient } from "@vectorize-io/hindsight-client";
 import fs from "fs";
 import { routeThinking, preloadThinkRouter } from "./thinkRouter.js";
+import { novaTools, executeTool } from "./tools.js";
 
 dotenv.config();
 
@@ -199,6 +200,57 @@ app.post(
 // 4. CHAT
 // ==========================================
 
+const MAX_TOOL_ROUNDS = 5;
+
+async function streamOllamaRound(payload, onChunk) {
+  const ollamaRes = await fetch(
+    `${OLLAMA_URL.replace(/\/+$/, "")}/api/chat`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+
+  if (!ollamaRes.ok) {
+    const errorText = await ollamaRes.text();
+    throw new Error(`Ollama HTTP ${ollamaRes.status}: ${errorText}`);
+  }
+
+  const round = { content: "", thinking: "", toolCalls: [], final: null };
+  let buffer = "";
+
+  const handleLine = (line) => {
+    if (!line.trim()) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch (error) {
+      console.error("Stream parsing warning:", error.message);
+      return;
+    }
+    if (parsed.error) throw new Error(parsed.error);
+    if (parsed.done) round.final = parsed;
+    if (parsed.message?.content) round.content += parsed.message.content;
+    if (parsed.message?.thinking) round.thinking += parsed.message.thinking;
+    if (parsed.message?.tool_calls) {
+      round.toolCalls.push(...parsed.message.tool_calls);
+    }
+  };
+
+  for await (const chunk of ollamaRes.body) {
+    const chunkStr = chunk.toString();
+    onChunk(chunkStr);
+    buffer += chunkStr;
+    const lines = buffer.split("\n");
+    buffer = lines.pop();
+    lines.forEach(handleLine);
+  }
+  if (buffer.trim()) handleLine(buffer);
+
+  return round;
+}
+
 app.post(
   "/api/chat",
   authenticateBackend,
@@ -206,28 +258,38 @@ app.post(
   async (req, res) => {
     const requestStarted = Date.now();
 
-        const { session_id, route_think, router_context, ...ollamaPayload } = req.body;
+    const { session_id, route_think, router_context, use_tools, ...ollamaPayload } =
+      req.body;
 
     console.log("\n----------------------------------------");
     console.log("📨 NEW CHAT REQUEST");
-    console.log(
-      "⏱️ Backend received request:",
-      new Date().toLocaleTimeString()
-    );
 
     let clientDisconnected = false;
-
     res.on("close", () => {
       if (!res.writableEnded) {
         clientDisconnected = true;
-
         console.log(
           "⚠️ Client disconnected. Finishing generation in background..."
         );
       }
     });
 
-          // ---- Think router: decide think on/off for this request ----
+    let headersWritten = false;
+    const send = (chunkStr) => {
+      if (clientDisconnected) return;
+      if (!headersWritten) {
+        res.writeHead(200, {
+          "Content-Type": "text/plain",
+          "Transfer-Encoding": "chunked",
+          "Cache-Control": "no-cache",
+        });
+        headersWritten = true;
+      }
+      res.write(chunkStr);
+    };
+
+    try {
+      // ---- Think router: decide think on/off for this request ----
       if (route_think) {
         const lastUser = [...(ollamaPayload.messages || [])]
           .reverse()
@@ -239,8 +301,8 @@ app.post(
 
         const decision = await routeThinking(typed, router_context || "");
 
-                fs.appendFile(
-          "router-log.jsonl",
+        fs.appendFile(
+          new URL("./router-log.jsonl", import.meta.url),
           JSON.stringify({
             t: new Date().toISOString(),
             session: session_id,
@@ -248,213 +310,80 @@ app.post(
             ctx: String(router_context || "").slice(-400),
             decision,
           }) + "\n",
-          () => {},
+          (err) => {
+            if (err) console.error("router-log write failed:", err.message);
+          }
         );
+        console.log("🧭 logged decision:", decision.source, decision.think);
 
         if (decision.think) {
-          delete ollamaPayload.think; 
+          delete ollamaPayload.think;
         } else {
           ollamaPayload.think = false;
         }
       }
 
-    try {
-      console.log("⏳ Sending request to Ollama...");
+      // ---- Tool loop ----
+      const payload = {
+        ...ollamaPayload,
+        messages: [...(ollamaPayload.messages || [])],
+      };
+      if (use_tools && novaTools.length > 0) payload.tools = novaTools;
 
-      const ollamaRes = await fetch(
-        `${OLLAMA_URL.replace(/\/+$/, "")}/api/chat`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(ollamaPayload),
+      let fullReply = "";
+      let lastFinal = null;
+
+      for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
+        if (round === MAX_TOOL_ROUNDS) delete payload.tools;
+
+        console.log(`⏳ Ollama round ${round + 1}...`);
+        const r = await streamOllamaRound(payload, send);
+        fullReply += r.content;
+        lastFinal = r.final;
+
+        if (!r.toolCalls.length) break;
+
+        payload.messages.push({
+          role: "assistant",
+          content: r.content,
+          ...(r.thinking ? { thinking: r.thinking } : {}),
+          tool_calls: r.toolCalls,
+        });
+
+        for (const call of r.toolCalls) {
+          const toolName = call.function?.name;
+          console.log(`🔧 Tool call: ${toolName}`, call.function?.arguments);
+          const result = await executeTool(call, process.env.PROJECT_ROOT);
+          payload.messages.push({
+            role: "tool",
+            tool_name: toolName,
+            content: String(result).slice(0, 12000),
+          });
         }
-      );
-
-      console.log(
-        `📡 Ollama response headers received: ${
-          Date.now() - requestStarted
-        } ms`
-      );
-
-      console.log(
-        "📡 Ollama HTTP status:",
-        ollamaRes.status
-      );
-
-      if (!ollamaRes.ok) {
-        const errorText = await ollamaRes.text();
-
-        throw new Error(
-          `Ollama HTTP ${ollamaRes.status}: ${errorText}`
-        );
       }
 
-      if (!clientDisconnected) {
-        res.writeHead(200, {
-          "Content-Type": "text/plain",
-          "Transfer-Encoding": "chunked",
-          "Cache-Control": "no-cache",
+      console.log(`🏁 OLLAMA FINISHED: ${Date.now() - requestStarted} ms`);
+
+      if (lastFinal) {
+        const seconds = (ns) =>
+          ns == null ? "not reported" : `${(ns / 1e9).toFixed(2)} sec`;
+        console.log("📊 Last round:", {
+          model: ollamaPayload.model,
+          load: seconds(lastFinal.load_duration),
+          promptEval: seconds(lastFinal.prompt_eval_duration),
+          generation: seconds(lastFinal.eval_duration),
+          promptTokens: lastFinal.prompt_eval_count,
+          generatedTokens: lastFinal.eval_count,
         });
       }
 
-      let fullReply = "";
-      let streamBuffer = "";
-      let ollamaFinal = null;
-
-      let firstChunkLogged = false;
-      let firstContentLogged = false;
-
-      // ======================================
-      // READ OLLAMA STREAM
-      // ======================================
-
-      for await (const chunk of ollamaRes.body) {
-        const now = Date.now();
-        const chunkStr = chunk.toString();
-
-        if (!firstChunkLogged) {
-          firstChunkLogged = true;
-
-          console.log(
-            `📦 FIRST OLLAMA CHUNK: ${
-              now - requestStarted
-            } ms`
-          );
-        }
-
-        if (!clientDisconnected) {
-          res.write(chunkStr);
-        }
-
-        streamBuffer += chunkStr;
-
-        const lines = streamBuffer.split("\n");
-
-        streamBuffer = lines.pop();
-
-        for (const line of lines) {
-          if (!line.trim()) continue;
-
-          try {
-            const parsed = JSON.parse(line);
-
-            if (parsed.done) {
-              ollamaFinal = parsed;
-            }
-
-            if (parsed.message?.content) {
-              if (!firstContentLogged) {
-                firstContentLogged = true;
-
-                console.log(
-                  `📝 FIRST ACTUAL WORD CONTENT: ${
-                    Date.now() - requestStarted
-                  } ms`
-                );
-              }
-
-              fullReply += parsed.message.content;
-            }
-
-          } catch (error) {
-            console.error(
-              "Stream parsing warning:",
-              error.message
-            );
-          }
-        }
-      }
-
-      if (streamBuffer.trim()) {
-        try {
-          const parsed = JSON.parse(streamBuffer);
-
-          if (parsed.done) {
-            ollamaFinal = parsed;
-          }
-
-          if (parsed.message?.content) {
-            if (!firstContentLogged) {
-              firstContentLogged = true;
-
-              console.log(
-                `📝 FIRST ACTUAL WORD CONTENT: ${
-                  Date.now() - requestStarted
-                } ms`
-              );
-            }
-
-            fullReply += parsed.message.content;
-          }
-
-        } catch (error) {
-          console.error(
-            "Final stream parsing warning:",
-            error.message
-          );
-        }
-      }
-
-      console.log(
-        `🏁 OLLAMA STREAM FINISHED: ${
-          Date.now() - requestStarted
-        } ms`
-      );
-
-      // ======================================
-      // OLLAMA PERFORMANCE BREAKDOWN
-      // ======================================
-
-      if (ollamaFinal) {
-        const seconds = (ns) =>
-          ns == null
-            ? "not reported"
-            : `${(ns / 1e9).toFixed(2)} sec`;
-
-        console.log("📊 OLLAMA PERFORMANCE BREAKDOWN");
-        console.log("Model:", ollamaPayload.model);
-        console.log(
-          "Load duration:",
-          seconds(ollamaFinal.load_duration)
-        );
-        console.log(
-          "Prompt evaluation:",
-          seconds(ollamaFinal.prompt_eval_duration)
-        );
-        console.log(
-          "Generation:",
-          seconds(ollamaFinal.eval_duration)
-        );
-        console.log(
-          "Total Ollama duration:",
-          seconds(ollamaFinal.total_duration)
-        );
-        console.log(
-          "Prompt tokens:",
-          ollamaFinal.prompt_eval_count
-        );
-        console.log(
-          "Generated tokens:",
-          ollamaFinal.eval_count
-        );
-      }
-
-      // ======================================
-      // SAVE COMPLETED ASSISTANT MESSAGE
-      // ======================================
-
+      // ---- Save completed assistant message ----
       if (session_id && fullReply.trim()) {
         console.log("💾 Saving completed assistant reply...");
-
         try {
           if (!CLOUDFLARE_API_URL) {
-            throw new Error(
-              "CLOUDFLARE_API_URL is not configured"
-            );
+            throw new Error("CLOUDFLARE_API_URL is not configured");
           }
-
           const saveRes = await fetch(
             `${CLOUDFLARE_API_URL.replace(/\/+$/, "")}/api/save-message`,
             {
@@ -470,44 +399,26 @@ app.post(
               }),
             }
           );
-
           if (!saveRes.ok) {
             const errorText = await saveRes.text();
-
             throw new Error(
               `Cloudflare save failed (${saveRes.status}): ${errorText}`
             );
           }
-
           console.log("✅ D1 Assistant Message Saved!");
-
         } catch (error) {
-          console.error(
-            "❌ D1 Assistant Message Save Failed:",
-            error.message
-          );
+          console.error("❌ D1 Assistant Message Save Failed:", error.message);
         }
       }
 
-      if (!clientDisconnected && !res.writableEnded) {
-        res.end();
-      }
-
+      if (!clientDisconnected && !res.writableEnded) res.end();
       console.log("----------------------------------------\n");
-
     } catch (error) {
       console.error("❌ Backend Chat Error:", error);
-
-      console.log(
-        `⏱️ Failed after: ${
-          Date.now() - requestStarted
-        } ms`
-      );
+      console.log(`⏱️ Failed after: ${Date.now() - requestStarted} ms`);
 
       if (!res.headersSent && !clientDisconnected) {
-        res.status(502).json({
-          error: error.message,
-        });
+        res.status(502).json({ error: error.message });
       } else if (!clientDisconnected && !res.writableEnded) {
         res.end();
       }
