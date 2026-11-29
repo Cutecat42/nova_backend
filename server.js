@@ -357,7 +357,7 @@ app.post(
           payload.messages.push({
             role: "tool",
             tool_name: toolName,
-            content: String(result).slice(0, 12000),
+            content: String(result).slice(0, 100000),
           });
         }
       }

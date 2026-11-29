@@ -18,7 +18,7 @@ const READABLE_EXTENSIONS = new Set([
 ]);
 
 const MAX_ENTRIES = 200;
-const MAX_FILE_CHARS = 20000;
+const MAX_FILE_CHARS = 100000;
 const MAX_WEB_CHARS = 4000;
 
 // Re-read on every call so editing projects.json needs no restart.
