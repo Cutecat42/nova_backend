@@ -7,3 +7,6 @@ models/
 router-env/
 router-log.jsonl
 projects.json
+testCoding.js
+coding-results.json
+coding-history.jsonl
