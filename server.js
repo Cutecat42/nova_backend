@@ -200,6 +200,53 @@ app.post(
 // 4. CHAT
 // ==========================================
 
+// ---------- Auto bracket check for pasted code ----------
+const FENCE_LANGS = {
+  js: "javascript", javascript: "javascript", jsx: "jsx", ts: "typescript",
+  typescript: "typescript", tsx: "tsx", java: "java", py: "python",
+  python: "python", c: "c", cpp: "cpp", "c++": "cpp", cs: "csharp",
+  csharp: "csharp", php: "php", css: "css", json: "json", go: "go",
+  rust: "rust", kotlin: "kotlin", swift: "swift",
+};
+
+function guessLanguage(code) {
+  if (
+    /System\.out\.|\bpublic\s+(static\s+)?(class|void|int|String)\b|\bimport\s+java\./.test(
+      code,
+    )
+  ) {
+    return "java";
+  }
+  if (
+    /^\s*def\s+\w+\(|^\s*elif\b/m.test(code) &&
+    !/[{};]\s*$/m.test(code)
+  ) {
+    return "python";
+  }
+  return "javascript";
+}
+
+const CODE_LINE =
+  /[{};]\s*$|^\s*(class|function|def|public|private|protected|static|if|for|while|return|import|const|let|var)\b/;
+
+function extractPastedCode(text) {
+  const fenced = text.match(/```([\w+#-]*)\n([\s\S]*?)```/);
+  if (fenced && fenced[2].trim().split("\n").length >= 2) {
+    return {
+      code: fenced[2],
+      language: FENCE_LANGS[fenced[1].toLowerCase()] || guessLanguage(fenced[2]),
+    };
+  }
+
+  const lines = text.split("\n");
+  if (lines.length < 4 || !/[{}]/.test(text)) return null;
+  if (lines.filter((l) => CODE_LINE.test(l)).length < 3) return null;
+
+  const start = lines.findIndex((l) => CODE_LINE.test(l));
+  const code = lines.slice(start).join("\n");
+  return { code, language: guessLanguage(code) };
+}
+
 const MAX_TOOL_ROUNDS = 8;
 
 async function streamOllamaRound(payload, onChunk) {
@@ -330,6 +377,42 @@ app.post(
       };
       if (use_tools && novaTools.length > 0) payload.tools = novaTools;
 
+            console.log(
+        "🧰 Tools sent:",
+        payload.tools ? payload.tools.map((t) => t.function.name) : "NONE",
+      );
+
+      if (use_tools) {
+        const lastIdx = payload.messages.map((m) => m.role).lastIndexOf("user");
+        if (lastIdx >= 0) {
+          const original = String(payload.messages[lastIdx].content || "");
+          const typed = original.split("\n\n[CURRENT SAVED LISTS")[0];
+          const pasted = extractPastedCode(typed);
+
+          if (pasted) {
+            try {
+              const raw = await executeTool(
+                { function: { name: "check_brackets", arguments: pasted } },
+                process.env.PROJECT_ROOT,
+              );
+              const parsed = JSON.parse(raw);
+              console.log("🔍 Auto bracket check:", String(raw).slice(0, 300));
+
+              if (!parsed.error) {
+                payload.messages[lastIdx] = {
+                  ...payload.messages[lastIdx],
+                  content:
+                    original +
+                    `\n\n[AUTOMATIC BRACKET CHECK: this is the result of check_brackets run on the code pasted above (line 1 = the first line of the pasted code). Base your explanation on this result only.]\n${raw}`,
+                };
+              }
+            } catch (e) {
+              console.error("Auto bracket check failed:", e.message);
+            }
+          }
+        }
+      }
+
       let fullReply = "";
       let lastFinal = null;
 
@@ -354,6 +437,10 @@ app.post(
           const toolName = call.function?.name;
           console.log(`🔧 Tool call: ${toolName}`, call.function?.arguments);
           const result = await executeTool(call, process.env.PROJECT_ROOT);
+                    console.log(
+            `🔧 Tool result (${toolName}):`,
+            String(result).slice(0, 600),
+          );
           payload.messages.push({
             role: "tool",
             tool_name: toolName,

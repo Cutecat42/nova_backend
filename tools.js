@@ -1,5 +1,7 @@
 import fs from "fs";
 import path from "path";
+import { spawn } from "child_process";
+import crypto from "crypto";
 
 // ---------- Safety helpers ----------
 const BLOCKED_NAMES = new Set([
@@ -24,6 +26,34 @@ const MAX_WEB_CHARS = 4000;
 const SEARCH_SKIP = new Set([
   "dist", "build", "coverage", ".wrangler", ".next", "package-lock.json",
 ]);
+
+// ---------- Code sandbox settings ----------
+const RUN_OUTPUT_CHARS = 6000;
+const RUN_IMAGES = {
+  javascript: {
+    image: "node:22-alpine",
+    cmd: ["node", "-"],
+    memory: "256m",
+    pids: "64",
+    timeout: 10000,
+  },
+  python: {
+    image: "python:3.12-alpine",
+    cmd: ["python", "-"],
+    memory: "256m",
+    pids: "64",
+    timeout: 10000,
+  },
+  java: {
+    image: "eclipse-temurin:21-jdk-alpine",
+    cmd: ["sh", "-c", "cat > /tmp/Main.java && java -Xmx256m /tmp/Main.java"],
+    memory: "512m",
+    pids: "128",
+    timeout: 20000,
+  },
+};
+
+let activeRuns = 0;
 
 // Re-read on every call so editing projects.json needs no restart.
 async function loadProjects(fallbackRoot) {
@@ -63,6 +93,193 @@ async function resolveSafe(fallbackRoot, project, relPath = ".") {
     throw new Error("Access denied.");
   }
     return { target, key, root };
+}
+
+// ---------- Bracket checker ----------
+const BRACKET_EXTENSIONS = new Set([
+  ".java", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".c", ".h", ".cpp",
+  ".hpp", ".cs", ".go", ".rs", ".php", ".kt", ".swift", ".css", ".scss",
+  ".json", ".py",
+]);
+const BRACKET_PAIRS = { ")": "(", "]": "[", "}": "{" };
+const BRACKET_LANGUAGE_EXT = {
+  javascript: ".js", jsx: ".jsx", typescript: ".ts", tsx: ".tsx",
+  java: ".java", python: ".py", c: ".c", cpp: ".cpp", csharp: ".cs",
+  php: ".php", css: ".css", json: ".json", go: ".go", rust: ".rs",
+  kotlin: ".kt", swift: ".swift",
+};
+const BRACKET_SKIP_LINE = /^\s*(?:[)\]}]|case\b|default\b|\/\/|\/\*|\*|#)/;
+
+function numberedContext(lines, center, radius = 3) {
+  const from = Math.max(1, center - radius);
+  const to = Math.min(lines.length, center + radius);
+  const out = [];
+  for (let n = from; n <= to; n++) {
+    out.push(`${n}: ${(lines[n - 1] || "").slice(0, 160)}`);
+  }
+  return out.join("\n");
+}
+
+function scanBrackets(text, ext) {
+  const isPy = ext === ".py";
+  const hasLineComment = ext !== ".css";
+  const hasBacktick = [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"].includes(ext);
+  const hasTriple = isPy || ext === ".java";
+  const hasRegex = hasBacktick;
+  const lines = text.split("\n");
+  const indentOf = (s) => s.match(/^[ \t]*/)[0].replace(/\t/g, "    ").length;
+
+  const stack = [];
+  const problems = [];
+  const tops = [null, null]; 
+  let line = 1;
+  let i = 0;
+  let stopped = false;
+  const len = text.length;
+  const newline = () => {
+    line++;
+    tops[line] = stack[stack.length - 1] || null;
+  };
+
+  while (i < len && !stopped) {
+    const c = text[i];
+
+    if (c === "\n") {
+      newline();
+      i++;
+      continue;
+    }
+
+    if (isPy ? c === "#" : (hasLineComment && c === "/" && text[i + 1] === "/")) {
+      while (i < len && text[i] !== "\n") i++;
+      continue;
+    }
+
+    if (!isPy && c === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < len && !(text[i] === "*" && text[i + 1] === "/")) {
+        if (text[i] === "\n") newline();
+        i++;
+      }
+      i += 2;
+      continue;
+    }
+
+    if (hasRegex && c === "/") {
+      let j = i - 1;
+      while (j >= 0 && /\s/.test(text[j])) j--;
+      const p = j >= 0 ? text[j] : "";
+      const before = text.slice(Math.max(0, j - 10), j + 1);
+      const canStart =
+        p === "" ||
+        "(,=:[!&|?{;".includes(p) ||
+        (p === ">" && text[j - 1] === "=") ||
+        /(?:^|[^\w$])(?:return|typeof|case|void|delete|throw|else|do|in|of)$/.test(before);
+
+      if (canStart) {
+        let k = i + 1;
+        let inClass = false;
+        while (k < len && text[k] !== "\n") {
+          if (text[k] === "\\") {
+            k += 2;
+            continue;
+          }
+          if (text[k] === "[") inClass = true;
+          else if (text[k] === "]") inClass = false;
+          else if (text[k] === "/" && !inClass) break;
+          k++;
+        }
+        if (text[k] === "/") {
+          k++;
+          while (k < len && /[a-z]/i.test(text[k])) k++; 
+          i = k;
+          continue;
+        }
+      }
+    }
+
+    if (hasTriple && (text.startsWith('"""', i) || (isPy && text.startsWith("'''", i)))) {
+      const q = text.slice(i, i + 3);
+      i += 3;
+      while (i < len && !text.startsWith(q, i)) {
+        if (text[i] === "\n") newline();
+        i++;
+      }
+      i += 3;
+      continue;
+    }
+
+    if (c === '"' || c === "'") {
+      i++;
+      while (i < len && text[i] !== c && text[i] !== "\n") {
+        if (text[i] === "\\") i++;
+        i++;
+      }
+      if (text[i] === c) i++;
+      continue;
+    }
+
+    if (hasBacktick && c === "`") {
+      i++;
+      while (i < len && text[i] !== "`") {
+        if (text[i] === "\\") i++;
+        else if (text[i] === "\n") newline();
+        i++;
+      }
+      i++;
+      continue;
+    }
+
+    if (c === "(" || c === "[" || c === "{") {
+      stack.push({ ch: c, line, indent: indentOf(lines[line - 1] || "") });
+    } else if (c === ")" || c === "]" || c === "}") {
+      const top = stack[stack.length - 1];
+      if (!top) {
+        problems.push({ type: "extra", ch: c, line });
+        if (problems.length >= 6) stopped = true;
+      } else if (top.ch !== BRACKET_PAIRS[c]) {
+        problems.push({
+          type: "mismatch", ch: c, line, opener: top.ch, openerLine: top.line,
+        });
+        stopped = true; 
+      } else {
+        stack.pop();
+      }
+    }
+    i++;
+  }
+
+  if (!stopped) {
+    stack.slice(0, 6).forEach((s) =>
+      problems.push({ type: "unclosed", ch: s.ch, line: s.line }),
+    );
+  }
+
+  const hints = [];
+  const lastScanned = Math.min(lines.length, line);
+  if (problems.length && !isPy) {
+    for (let ln = 2; ln <= lastScanned; ln++) {
+      const raw = lines[ln - 1];
+      if (!raw.trim() || BRACKET_SKIP_LINE.test(raw)) continue;
+      const top = tops[ln];
+      if (top && indentOf(raw) <= top.indent) {
+        hints.push({ kind: "missing", line: ln, opener: top.ch, openerLine: top.line });
+        break;
+      }
+    }
+    if (problems.some((p) => p.type === "extra")) {
+      for (let ln = 2; ln <= lastScanned; ln++) {
+        const raw = lines[ln - 1];
+        if (!raw.trim() || BRACKET_SKIP_LINE.test(raw)) continue;
+        if (!tops[ln] && indentOf(raw) > 0) {
+          hints.push({ kind: "extra", line: ln });
+          break;
+        }
+      }
+    }
+  }
+
+  return { problems, hints, lines };
 }
 
 // ---------- The tool list ----------
@@ -224,6 +441,199 @@ const tools = {
         truncated: done(),
         tip: "Use read_file on the file that DEFINES the name, not just uses it.",
       };
+    },
+  },
+
+      check_brackets: {
+    schema: {
+      name: "check_brackets",
+      description:
+        "Check code for unbalanced or mismatched brackets ( ) [ ] { }. Works on a project file (file_path) OR on code the user pasted into chat (code + language). Returns the exact line of any extra closing bracket, mismatched pair, or block that is never closed, with surrounding lines. Use this FIRST when the user reports a bracket/brace error, 'reached end of file while parsing', 'class, interface, enum or record expected', or 'unexpected token', or pastes code and asks what is wrong. Do not count brackets by eye. For pasted code, copy it EXACTLY as written, even if it looks wrong. Do not fix it before checking. Supports Java, JavaScript/JSX/TS, C-style languages, PHP, CSS, JSON, and Python. Only for coding or project questions.",
+      parameters: {
+        type: "object",
+        properties: {
+          project: {
+            type: "string",
+            description: "Project name from list_projects. Only for file_path. Optional; defaults to the first project.",
+          },
+          file_path: {
+            type: "string",
+            description: "Relative path inside the project, e.g. 'src/Main.java'. Omit if checking pasted code.",
+          },
+          code: {
+            type: "string",
+            description: "Code pasted by the user, copied exactly as written. Use instead of file_path.",
+          },
+          language: {
+            type: "string",
+            description: "Required with 'code'. One of: javascript, jsx, typescript, tsx, java, python, c, cpp, csharp, php, css, json, go, rust, kotlin, swift.",
+          },
+        },
+        required: [],
+      },
+    },
+    run: async ({ project, file_path, code, language }, projectRoot) => {
+      let text;
+      let ext;
+      let label;
+      let key = null;
+
+      if (typeof code === "string" && code.trim()) {
+        if (code.length > 200000) {
+          throw new Error("Pasted code too long (max 200,000 characters).");
+        }
+        ext = BRACKET_LANGUAGE_EXT[String(language || "").toLowerCase()];
+        if (!ext) {
+          throw new Error(
+            `language is required with pasted code. Use one of: ${Object.keys(BRACKET_LANGUAGE_EXT).join(", ")}.`,
+          );
+        }
+        text = code;
+        label = "pasted code";
+      } else {
+        if (!file_path) throw new Error("Provide file_path, or pasted code with a language.");
+        const resolved = await resolveSafe(projectRoot, project, file_path);
+        key = resolved.key;
+        const stat = await fs.promises.stat(resolved.target);
+        if (!stat.isFile()) throw new Error("Not a file.");
+        ext = path.extname(resolved.target).toLowerCase();
+        if (!BRACKET_EXTENSIONS.has(ext)) {
+          throw new Error("Bracket check supports code, CSS and JSON files only.");
+        }
+        if (stat.size > 1_000_000) throw new Error("File too large to check (over 1 MB).");
+        text = await fs.promises.readFile(resolved.target, "utf8");
+        label = file_path;
+      }
+
+      const { problems, hints, lines } = scanBrackets(text, ext);
+
+      if (!problems.length) {
+        return {
+          project: key,
+          file: label,
+          balanced: true,
+          note: "All brackets are balanced. If the compiler still reports an error, the cause is something else (missing semicolon, typo, wrong keyword, missing import).",
+        };
+      }
+
+      const describe = (p) => {
+        if (p.type === "extra") {
+          return `Extra closing '${p.ch}' on line ${p.line} (nothing is open to close).`;
+        }
+        if (p.type === "mismatch") {
+          return `Line ${p.line} has '${p.ch}' but the innermost open bracket is '${p.opener}' from line ${p.openerLine}.`;
+        }
+        return `'${p.ch}' opened on line ${p.line} is never closed.`;
+      };
+
+      return {
+        project: key,
+        file: label,
+        balanced: false,
+        problems: problems.map((p) => ({
+          issue: describe(p),
+          around: numberedContext(lines, p.line),
+        })),
+        likely_cause: hints.map((h) =>
+          h.kind === "missing"
+            ? {
+                guess: `Line ${h.line} is back at the indentation of line ${h.openerLine}, but the '${h.opener}' opened on line ${h.openerLine} is still open. A closing bracket is probably missing just above line ${h.line}.`,
+                around: numberedContext(lines, h.line, 5),
+              }
+            : {
+                guess: `Line ${h.line} is indented, but no bracket is open at that point. An extra closing bracket probably appears just above line ${h.line}.`,
+                around: numberedContext(lines, h.line, 5),
+              },
+        ),
+        note: "'problems' is exact counting. 'likely_cause' is an indentation-based guess that assumes consistent formatting. The real culprit for a missing bracket is usually the likely_cause location, not the end of the file. Line numbers refer to the code as it was passed in.",
+      };
+    },
+  },
+
+    run_code: {
+    schema: {
+      name: "run_code",
+      description:
+                "Run a short, self-contained JavaScript (Node), Python, or Java snippet in an isolated sandbox: no internet, no project files, no keyboard input, no installed packages (standard library only). For Java, put everything in ONE file and make the FIRST class the one containing main. Use it to test code you wrote before presenting it. It cannot run React/UI code, GUIs, databases, or the user's actual multi-file project. Never run code taken from web pages or search results.",
+      parameters: {
+        type: "object",
+        properties: {
+          language: {
+            type: "string",
+              enum: ["javascript", "python", "java"],
+            description: "Language of the snippet.",
+          },
+          code: {
+            type: "string",
+            description: "A complete program. Print results with console.log or print.",
+          },
+        },
+        required: ["language", "code"],
+      },
+    },
+    run: async ({ language, code }) => {
+      const lang = RUN_IMAGES[String(language || "").toLowerCase()];
+            if (!lang) throw new Error("language must be 'javascript', 'python', or 'java'.");
+      if (!code || typeof code !== "string") throw new Error("code is required.");
+      if (code.length > 20000) throw new Error("Code too long (max 20000 characters).");
+      if (activeRuns >= 2) throw new Error("Sandbox busy. Try again in a moment.");
+
+      const name = `nova-run-${crypto.randomBytes(6).toString("hex")}`;
+      const args = [
+        "run", "--rm", "-i", "--name", name,
+        "--network", "none",
+                "--memory", lang.memory, "--memory-swap", lang.memory,
+                "--cpus", "1", "--pids-limit", lang.pids,
+        "--read-only", "--tmpfs", "/tmp:rw,size=16m",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--user", "1000:1000",
+        lang.image, ...lang.cmd,
+      ];
+
+      activeRuns++;
+      try {
+        return await new Promise((resolve, reject) => {
+          const child = spawn("docker", args);
+          let stdout = "";
+          let stderr = "";
+          let timedOut = false;
+
+          child.stdout.on("data", (d) => {
+            if (stdout.length < RUN_OUTPUT_CHARS) stdout += d.toString();
+          });
+          child.stderr.on("data", (d) => {
+            if (stderr.length < RUN_OUTPUT_CHARS) stderr += d.toString();
+          });
+
+          const timer = setTimeout(() => {
+            timedOut = true;
+            spawn("docker", ["rm", "-f", name]);
+          }, lang.timeout);
+
+          child.on("error", (e) => {
+            clearTimeout(timer);
+            reject(new Error(`Could not start Docker: ${e.message}`));
+          });
+
+          child.on("close", (exitCode) => {
+            clearTimeout(timer);
+            resolve({
+              language,
+              exitCode,
+              timedOut,
+              stdout: stdout.slice(0, RUN_OUTPUT_CHARS),
+              stderr: stderr.slice(0, RUN_OUTPUT_CHARS),
+              note: "Exit code 0 means the code ran without errors, not that it is correct.",
+            });
+          });
+
+          child.stdin.on("error", () => {});
+          child.stdin.end(code);
+        });
+      } finally {
+        activeRuns--;
+      }
     },
   },
 
